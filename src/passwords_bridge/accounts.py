@@ -1,7 +1,5 @@
 """Account metadata used for selection and aliases. Secret values stay in memory."""
 
-from dataclasses import dataclass, field
-import json
 from urllib.parse import urlsplit
 
 from .browser import BridgeError
@@ -21,7 +19,7 @@ def host(value):
 
 
 def identity_key(identity):
-    return json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return (identity['kind'], identity['username'], identity['title'], tuple(identity['sites']))
 
 
 def validate_identity(identity):
@@ -45,12 +43,14 @@ def validate_identity(identity):
             'title': identity['title'], 'sites': list(sites)}
 
 
-@dataclass
 class Account:
-    identity: dict
-    value: str = field(repr=False)
-    duplicate: bool = False
-    has_otp: bool = True
+    # Keep rows lightweight on the Script Filter path. The default object repr
+    # includes neither account metadata nor the in-memory value.
+    __slots__ = ('identity', 'value', 'duplicate', 'has_otp')
+
+    def __init__(self, identity, value, duplicate=False, has_otp=True):
+        self.identity, self.value = identity, value
+        self.duplicate, self.has_otp = duplicate, has_otp
 
     @property
     def username(self):
@@ -79,6 +79,7 @@ class Account:
 
 def account_list(entries, kind, domain, username='', metadata_only=False):
     result = []
+    seen = {}
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -102,13 +103,11 @@ def account_list(entries, kind, domain, username='', metadata_only=False):
             continue
         identity = {'kind': kind, 'username': user, 'title': title if isinstance(title, str) else '',
                     'sites': sorted(set(sites))}
-        result.append(Account(identity, value))
-    counts = {}
-    for item in result:
-        key = identity_key(item.identity)
-        counts[key] = counts.get(key, 0) + 1
-    for item in result:
-        item.duplicate = counts[identity_key(item.identity)] > 1
+        item = Account(identity, value)
+        first = seen.setdefault(identity_key(identity), item)
+        if first is not item:
+            first.duplicate = item.duplicate = True
+        result.append(item)
     return sorted(result, key=lambda item: (item.username.casefold(), item.label.casefold(), item.sites))
 
 
@@ -131,9 +130,13 @@ def resolve_otp_metadata(accounts, identity):
     return matches[0]
 
 
+def same_site(password, code):
+    sites = {host(site) for site in password.sites} - {''}
+    return any(host(site) in sites for site in code.sites)
+
+
 def otp_matches(password, codes):
     # No cross-account fallback. A different domain needs an explicit selection.
     same_user = [item for item in codes if item.username == password.username]
-    sites = {host(site) for site in password.sites}
-    exact = [item for item in same_user if any(host(site) in sites for site in item.sites)]
+    exact = [item for item in same_user if same_site(password, item)]
     return exact if exact else same_user

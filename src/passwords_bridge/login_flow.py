@@ -1,6 +1,6 @@
 """Account picker -> password -> optional fresh OTP, entirely inside the broker."""
 
-from .accounts import Account, account_list, host, otp_matches, resolve_identity, resolve_otp_metadata
+from .accounts import Account, account_list, otp_matches, resolve_identity, resolve_otp_metadata, same_site
 from .aliases import AliasExists, alias_name
 from .browser import BridgeError
 from .local_ui import LocalUI
@@ -50,14 +50,14 @@ class LoginFlow:
 
     def load_password(self, identity, force_refresh=False):
         if force_refresh:
-            self.manager.drop_cached_password(identity)
+            self.manager.drop_cached_password(self.domain, identity)
         else:
-            cached = self.manager.get_cached_password(identity)
+            cached = self.manager.get_cached_password(self.domain, identity)
             if cached is not None:
                 self.manager.log('password_cache_hit')
                 return cached
         resolved = resolve_identity(self.fetch('password', identity['username']), identity)
-        self.manager.put_cached_password(resolved)
+        self.manager.put_cached_password(self.domain, resolved)
         return resolved
 
     def save_alias(self, account, name=''):
@@ -105,8 +105,7 @@ class LoginFlow:
                 # This cache is keyed by domain, so populate it with the whole
                 # website catalogue, never just the selected alias's username.
                 codes = self.fetch('otp_list', '')
-                self.manager.catalog_cache[(self.domain, 'otp')] = (
-                    self.manager.clock(), 'otp', codes, bool(codes))
+                self.manager.store_otp_catalog(self.domain, codes)
             except BridgeError:
                 if not self.manager.cache_session_valid():
                     raise
@@ -125,7 +124,9 @@ class LoginFlow:
             try:
                 codes = self.fetch('otp_list', primary.username)
             except BridgeError:
-                self.manager.guard()
+                # A cancelled PIN or expired pairing is not a metadata error.
+                if not self.manager.cache_session_valid():
+                    raise
                 self.manager.log('otp_metadata_unavailable')
                 # Compatibility fallback is allowed only after the user explicitly
                 # requests an OTP, never while they are merely choosing a password.
@@ -133,7 +134,7 @@ class LoginFlow:
         matches = otp_matches(primary, codes) if primary.kind == 'password' else codes
         if not matches:
             raise CredentialLookupError('这个账号没有可用验证码。')
-        exact_site = len(matches) == 1 and any(host(site) in {host(value) for value in primary.sites} for site in matches[0].sites)
+        exact_site = len(matches) == 1 and same_site(primary, matches[0])
         # The OTP button already confirms a single exact match. Broader domains
         # or multiple factors require their own explicit selection.
         selected = matches[0] if exact_site and not matches[0].duplicate else self.ui.choose(
@@ -153,27 +154,23 @@ class LoginFlow:
             if identity['kind'] == 'otp':
                 primary = resolve_otp_metadata(self.fetch('otp'), identity)
                 return self.present(primary, False)
-            primary = self.load_password(identity)
-            has_otp = self.account_has_otp(primary) if self.request['display'] else False
-            return self.present(primary, has_otp)
+            return self.run_selected(identity)
 
         try:
             passwords = self.fetch('password_list')
         except BridgeError:
-            self.manager.guard()
-            self.manager.log('password_metadata_unavailable')
-            if self.request['save_alias']:
+            if self.request['save_alias'] or not self.manager.cache_session_valid():
                 raise
+            self.manager.log('password_metadata_unavailable')
             passwords = self.fetch('password')
         codes, otp_unknown = [], bool(passwords)
         if not passwords:
             try:
                 codes = self.fetch('otp_list')
             except BridgeError:
-                self.manager.guard()
-                self.manager.log('otp_metadata_unavailable')
-                if self.request['save_alias']:
+                if self.request['save_alias'] or not self.manager.cache_session_valid():
                     raise
+                self.manager.log('otp_metadata_unavailable')
                 codes = self.fetch('otp')
             otp_unknown = False
         accounts = passwords or codes
@@ -194,7 +191,7 @@ class LoginFlow:
             return {'ok': True, 'message': '别名已保存。' if saved else '已取消保存别名。'}
         if primary.kind == 'password':
             if primary.value:
-                self.manager.put_cached_password(primary)
+                self.manager.put_cached_password(self.domain, primary)
             else:
                 primary = self.load_password(primary.identity)
         elif primary.kind == 'otp':
@@ -205,9 +202,10 @@ class LoginFlow:
     def run_selected(self, identity):
         """Copy one exact Alfred result without opening another account picker."""
         if identity['kind'] == 'password':
-            primary = self.load_password(identity)
-            has_otp = self.account_has_otp(primary) if self.request['display'] else False
-            return self.present(primary, has_otp)
+            # Resolve optional display metadata before loading a password so a
+            # re-pair during that lookup cannot carry an old secret across it.
+            has_otp = self.request['display'] and self.account_has_otp(Account(identity, ''))
+            return self.present(self.load_password(identity), has_otp)
         primary = resolve_otp_metadata(self.fetch('otp', identity['username']), identity)
         return self.present(primary, False)
 

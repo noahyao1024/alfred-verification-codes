@@ -19,9 +19,26 @@ def action_item(title, subtitle, action, icon=None, **values):
     return with_icon(item, icon) if icon else item
 
 
+def matching_aliases(records, needle):
+    """Rank a name the user typed ahead of incidental metadata matches."""
+    query = needle.casefold()
+    exact, prefixes, other = [], [], []
+    for record in records:
+        name = record['name'].casefold()
+        if name == query:
+            exact.append(record)
+        elif name.startswith(query):
+            prefixes.append(record)
+        else:
+            identity = record['identity']
+            if query in ' '.join((name, record['domain'], identity['username'], identity['title'])).casefold():
+                other.append(record)
+    return exact + prefixes + other
+
+
 def alias_item(record, management=False, display=False):
     identity = record['identity']
-    subtitle = display_text(record['domain'] + ' · ' + identity['username'] + ' · ' + identity['title'])
+    subtitle = display_text(' · '.join(filter(None, (record['domain'], identity['username'], identity['title']))))
     if display:
         item = action_item('显示并复制密码 · ' + record['name'], subtitle,
                            'login', icon='show', alias=record['name'], display=True)
@@ -33,7 +50,8 @@ def alias_item(record, management=False, display=False):
             item['mods']['cmd'] = {'arg': json.dumps({'action': 'select_otp', 'domain': record['domain'], 'identity': identity}),
                                    'subtitle': '直接复制这个账号的验证码'}
         return item
-    item = action_item(record['name'], subtitle, 'login', icon='alias', alias=record['name'])
+    title = ('复制验证码 · ' if identity['kind'] == 'otp' else '') + record['name']
+    item = action_item(title, subtitle, 'login', icon='alias', alias=record['name'])
     if management:
         item['mods'] = {
             'cmd': {'arg': json.dumps({'action': 'rename', 'name': record['name']}), 'subtitle': '重命名别名'},
@@ -51,12 +69,31 @@ def alias_item(record, management=False, display=False):
     return item
 
 
+def site_query(domain):
+    """Preserve single-label intranet hosts across Alfred search actions."""
+    return domain if '.' in domain else 'https://' + domain
+
+
+def _account_rank(identity, needle):
+    username, title = identity['username'], identity['title']
+    if username == needle:
+        return 0
+    query = needle.casefold()
+    if username.casefold() == query:
+        return 1
+    if title.casefold() == query:
+        return 2
+    if username.casefold().startswith(query) or title.casefold().startswith(query):
+        return 3
+    return 4
+
+
 def catalog_menu(domain, records, needle='', mode='password', fallback=False, has_otp=None, display=False):
     """Render secret-free account metadata directly in Alfred."""
     if mode not in ('password', 'otp'):
         raise BridgeError('账号列表类型无效。')
     terms = needle.casefold().split()
-    items = []
+    ranked = []
     for record in records:
         if (not isinstance(record, dict) or
                 not {'identity', 'duplicate'} <= set(record) <= {'identity', 'duplicate', 'has_otp'} or
@@ -72,7 +109,7 @@ def catalog_menu(domain, records, needle='', mode='password', fallback=False, ha
                                '密码' if account.kind == 'password' else '验证码']).casefold()
         if not all(term in searchable for term in terms):
             continue
-        row = account.row(len(items))
+        row = account.row(len(ranked))
         if display and account.kind == 'password':
             title, icon_name = '显示并复制密码 · ' + account.label, 'show'
         else:
@@ -115,7 +152,10 @@ def catalog_menu(domain, records, needle='', mode='password', fallback=False, ha
                     }
         else:
             item['subtitle'] = '记录标识重复，请先在系统「密码」中区分。'
-        items.append(item)
+        ranked.append((_account_rank(identity, needle) if terms else 0, item))
+    if terms:
+        ranked.sort(key=lambda pair: pair[0])
+    items = [item for _, item in ranked]
     if not items:
         items.append(with_icon({
             'title': '没有匹配的密码账号' if mode == 'password' else '没有匹配的验证码账号',
@@ -131,12 +171,12 @@ def catalog_menu(domain, records, needle='', mode='password', fallback=False, ha
         site_has_otp = bool(has_otp)
     if mode == 'password':
         if site_has_otp and not display:
-            switch = ('codes ' + domain + (' ' + needle if needle else ''), '查找此网站的验证码',
+            switch = ('codes ' + site_query(domain) + (' ' + needle if needle else ''), '查找此网站的验证码',
                       '回车选择验证码账号；有验证码的密码条目也可按 ⌘↩ 直接复制')
             items.append(action_item(switch[1], switch[2], 'search', icon='otp', query=switch[0]))
     elif not fallback:
         items.append(action_item('返回密码列表', '回车选择要复制的密码',
-                                 'search', icon='password', query=domain + (' ' + needle if needle else '')))
+                                 'search', icon='password', query=site_query(domain) + (' ' + needle if needle else '')))
     return {'items': items}
 
 
@@ -162,7 +202,7 @@ def alias_editor_menu(query, store, editor):
                                   icon='alias', draft=draft['id'], name=name, replace=replace)]}
 
 
-def menu(query, store=None, editor=None):
+def menu(query, store=None, editor=None, records=None):
     store = store or AliasStore()
     query = query.strip()
     if query == 'alias save' or query.startswith('alias save '):
@@ -173,6 +213,10 @@ def menu(query, store=None, editor=None):
     if query == 'lock':
         return {'items': [action_item('锁定当前会话', '下次使用时重新配对',
                                       'lock', icon='lock')]}
+    if query == 'codes':
+        return {'items': [with_icon({'title': '输入网站以查找验证码',
+                                     'subtitle': '例如 pass codes github · 选中账号后回车复制',
+                                     'valid': False}, 'otp')]}
     if query == 'help':
         return {'items': [
             with_icon({'title': '搜索网站或别名',
@@ -206,13 +250,11 @@ def menu(query, store=None, editor=None):
         return {'items': [action_item('重命名别名 ' + values['name'], '保留原账号绑定',
                                       'rename', icon='alias', **values)]}
 
-    records = store.all()
+    if records is None:
+        records = store.all()
     alias_mode = query == 'alias' or query.startswith('alias ')
     needle = query[5:].strip() if alias_mode else query.lstrip('@')
-    matches = [record for record in records if needle.casefold() in
-               (' '.join([record['name'], record['domain'], record['identity']['username'], record['identity']['title']])).casefold()]
-    exact = [record for record in matches if record['name'].casefold() == needle.casefold()]
-    matches = exact + [record for record in matches if record not in exact]
+    matches = matching_aliases(records, needle)
     items = [alias_item(record, management=alias_mode) for record in matches]
     if not query:
         items += [with_icon({'title': '搜索网站或别名',

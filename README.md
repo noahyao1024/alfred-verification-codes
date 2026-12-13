@@ -96,8 +96,15 @@ copy the matching code; `pass alias` retains its management shortcuts above.
 Typing a saved alias prefix, such as `pass gh` for `gh-work`, shows local alias
 matches without contacting the password service. Choose the additional website
 result to query `gh.com`, or type a full domain directly. Use `pass @gh` to search
-only aliases. Switching between password and code lists preserves the account
-filter, including Chinese filter text.
+only aliases. An exact alias comes first, followed by name prefixes and other
+matches. A partial command such as `pass sta` also stays local. Select the
+website action or type `sta.com` to query it. A lookup for an OTP alias in
+`pshow` points to its regular copy command.
+
+When filtering a website, an exact username ranks first, followed by other
+case variants, exact titles, prefixes and remaining matches. Switching between
+passwords and codes preserves the filter, including Chinese text, and keeps
+single-label hosts such as `https://intranet` on the same host.
 
 Aliases
 contain only its query domain, username, title, sites, and credential kind, never
@@ -202,6 +209,7 @@ dist/    built .alfredworkflow package
 ./build.sh              # runs TOTP vectors and integration boundary tests, then packages
 python3 build_plist.py  # regenerate info.plist only
 swift make_icons.swift  # regenerate the bundled macOS result icons
+/usr/bin/python3 tests/benchmark_catalog.py  # synthetic cached searches and large catalogs
 ```
 
 After `pwsetup`, run `/usr/bin/python3 tests/check_native_bridge.py` for explicit
@@ -216,6 +224,23 @@ The build fails if the RFC 6238 vectors stop matching. That guard exists because
 this shipped once with a generator that had never been verified.
 
 ## Troubleshooting
+
+After importing 0.8.15, the next request replaces any older broker and may
+require a new pairing. Saved aliases and workflow configuration remain compatible.
+Cancelling a pairing ends the request, including verification-code lookups.
+
+`pass stats` reports account-list processing and the interval from broker
+submission through successful reply delivery. The latter includes processing.
+Neither includes starting the Alfred script or drawing the list. The benchmark
+also times the Script Filter in a new Python process with a temporary home
+directory, simulated accounts and a mock clipboard. It does not measure Apple
+authentication or Alfred rendering.
+
+The broker wakes the listener on completion, avoiding the previous 100 ms
+polling interval. Verification-code availability uses a username index.
+The client permits up to 2 MiB for a catalog response and 256 KiB for other
+responses. If a catalog exceeds that limit, it reports a list error and
+does not offer a partial set of accounts.
 
 **Touch ID and pairing are different events.** The workflow's pairing log cannot
 count macOS biometric prompts. Initial Apple pairing and credential access may

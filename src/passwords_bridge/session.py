@@ -80,8 +80,12 @@ class PasswordSession:
         self.evaluate('Object.assign(globalThis.__passwordsConfig,' + scope + '); true')
 
     def clear_scope(self):
+        # Individual reads and their enclosing operation both clean up. Skip
+        # the extra browser round trip only after a successful clear.
+        if not self.mode:
+            return
         self.evaluate('Object.assign(globalThis.__passwordsConfig,{domain:"",username:"",operation:""}); true')
-        self.domain = self.username = ''
+        self.domain = self.username = self.mode = ''
 
     def request(self, message):
         return self.evaluate("globalThis.__passwordsBridge.request(" + json.dumps(message) + ")")
@@ -186,13 +190,16 @@ return text returned of answer'''
         batch = self._catalog_expression(domain)
         dom = json.dumps(domain)
         self.domain = self.username = ""
-        return self.evaluate(
-            f"(async()=>{{const st=globalThis.__passwordsBridge.state();"
+        self.mode = 'catalog'
+        result = self.evaluate(
+            f"(async()=>{{try{{const st=globalThis.__passwordsBridge.state();"
             f"if(!st||!st.paired)return{{paired:false}};"
             f"Object.assign(globalThis.__passwordsConfig,{{domain:{dom},username:'',operation:'catalog'}});"
-            f"try{{return Object.assign({{paired:true}},await {batch});}}"
+            f"return Object.assign({{paired:true}},await {batch});}}"
             f"finally{{Object.assign(globalThis.__passwordsConfig,{{domain:'',username:'',operation:''}});}}}})()"
         )
+        self.mode = ''
+        return result
 
     def entries(self, mode):
         return decode_entries(self.query(mode))

@@ -157,6 +157,16 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.copies, ['SECRET-ALICE'])
         self.assertEqual(len(self.ui.pickers), 2)
 
+    def test_missing_hosts_cannot_count_as_exact_otp_match(self):
+        self.factory.codes = [{'username': 'alice', 'domain': 'https:///one'}]
+        identity = account_list([dict(PASSWORDS[0], sites=['https:///two'])],
+                                'password', 'example.com')[0].identity
+        self.ui = UI(choices=[None])
+        self.manager.select(select_request(identity, op='select_otp'))
+        self.assertEqual(len(self.ui.pickers), 1)
+        self.assertEqual(self.instances[0].otp_queries, 0)
+        self.assertEqual(self.copies, [])
+
     def test_bind_alias_copies_nothing_and_persists_only_metadata(self):
         self.manager.login(login_request(save_alias='personal'))
         self.assertEqual(self.copies, [])
@@ -209,6 +219,70 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.copies, ['000001'])
         self.assertEqual(self.instances[0].otp_metadata_queries, 1)  # from catalog only
         self.assertEqual(self.instances[0].otp_queries, 1)
+
+    def test_otp_presence_uses_exact_user_and_still_confirms_other_sites(self):
+        self.factory.codes = [{'username': 'ALICE', 'domain': 'example.com'},
+                              {'username': 'bob', 'domain': 'other.example.com'}]
+        rows = self.manager.catalog(catalog_request())['accounts']
+        self.assertEqual([row['has_otp'] for row in rows], [False, True])
+        self.ui = UI(choices=[None])
+        self.manager.select(select_request(rows[1]['identity'], op='select_otp'))
+        self.assertEqual(len(self.ui.pickers), 1)
+        self.assertEqual(self.instances[0].otp_queries, 0)
+        self.assertEqual(self.copies, [])
+
+    def test_recovered_otp_metadata_repairs_password_catalog_without_rescan(self):
+        original = self.factory.entries
+        def unavailable(session, kind):
+            if kind == 'otp_list':
+                raise BridgeError('unavailable')
+            return original(session, kind)
+        with patch.object(self.factory, 'entries', unavailable):
+            first = self.manager.catalog(catalog_request())
+        self.assertEqual([row['has_otp'] for row in first['accounts']], [True, True])
+        self.manager.catalog(catalog_request(mode='otp'))
+        recovered = self.manager.catalog(catalog_request())
+        self.assertEqual([row['has_otp'] for row in recovered['accounts']], [True, False])
+        self.assertEqual(self.instances[0].password_metadata_queries, 1)
+        self.assertEqual(self.copies, [])
+
+    def test_cancelled_otp_pairing_does_not_prompt_a_second_time(self):
+        self.manager.warm({'op': 'warm', 'idle_seconds': 300})
+        attempts = []
+        def cancel():
+            attempts.append(True)
+            raise BridgeError('cancelled')
+        self.instances[0].on_pair = cancel
+        identity = account_list(PASSWORDS, 'password', 'example.com')[0].identity
+        with self.assertRaisesRegex(BridgeError, 'cancelled'):
+            self.manager.select(select_request(identity, op='select_otp'))
+        self.assertEqual(attempts, [True])
+        self.assertEqual(self.instances[0].otp_queries, 0)
+        self.assertEqual(self.copies, [])
+
+    def test_password_cache_is_scoped_to_the_requested_domain(self):
+        sites = ['a.example.com', 'b.example.com']
+        self.factory.passwords = [dict(PASSWORDS[0], sites=sites)]
+        identity = account_list(self.factory.passwords, 'password', sites[0])[0].identity
+        self.manager.select(select_request(identity, domain=sites[0]))
+        self.factory.passwords = [dict(self.factory.passwords[0], PWD='FIXTURE-B')]
+        self.store.put('second', {'identity': identity, 'domain': sites[1]})
+        self.manager.login(login_request(domain='', alias='second', display=False))
+        self.manager.select(select_request(identity, domain=sites[0]))
+        self.assertEqual(self.copies, ['SECRET-ALICE', 'FIXTURE-B', 'SECRET-ALICE'])
+        self.assertEqual(self.instances[0].password_queries, 2)
+
+    def test_fresh_duplicate_catalog_invalidates_old_alias_password(self):
+        identity = account_list(PASSWORDS, 'password', 'example.com')[0].identity
+        self.store.put('first', {'identity': identity, 'domain': 'example.com'})
+        request = login_request(domain='', alias='first', display=False)
+        self.manager.login(request)
+        self.factory.passwords = [PASSWORDS[0], dict(PASSWORDS[0], PWD='DUPLICATE')]
+        rows = self.manager.catalog(catalog_request())['accounts']
+        self.assertTrue(all(row['duplicate'] for row in rows))
+        with self.assertRaises(CredentialLookupError):
+            self.manager.login(request)
+        self.assertEqual(self.copies, ['SECRET-ALICE'])
 
     def test_show_mode_hides_otp_button_when_account_has_no_otp(self):
         catalog = self.manager.catalog(catalog_request())
@@ -647,7 +721,7 @@ class InteractiveNativeTests(unittest.TestCase):
         self.assertIn('selftest passed', result.stdout)
 
     def test_interactive_rpc_never_returns_displayed_secret(self):
-        with tempfile.TemporaryDirectory(prefix='pw-ui-ipc-') as root:
+        with tempfile.TemporaryDirectory(prefix='pw-ui-ipc-', dir='/tmp') as root:
             ready = threading.Event()
             copies, panels = [], []
             ui = UI(actions=['otp', 'done'])
@@ -671,7 +745,7 @@ class InteractiveNativeTests(unittest.TestCase):
                 self.assertFalse(thread.is_alive())
 
     def test_catalog_rpc_returns_only_metadata_then_selects_without_picker(self):
-        with tempfile.TemporaryDirectory(prefix='pw-catalog-ipc-') as root:
+        with tempfile.TemporaryDirectory(prefix='pw-catalog-ipc-', dir='/tmp') as root:
             ready = threading.Event()
             copies, ui = [], UI(actions=['done'])
             thread = threading.Thread(target=broker.serve, kwargs={
@@ -692,6 +766,7 @@ class InteractiveNativeTests(unittest.TestCase):
                 self.assertNotIn('SECRET-', json.dumps(selected))
                 log = (Path(root) / 'session.log').read_text()
                 self.assertIn(' perf catalog_total ', log)
+                self.assertIn(' perf catalog_reply ', log)
                 self.assertIn(' perf password_value ', log)
                 self.assertNotIn('example.com', log)
                 self.assertNotIn('alice', log)

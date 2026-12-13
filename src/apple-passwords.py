@@ -18,7 +18,8 @@ from passwords_bridge.extension import data_dir, setup
 from passwords_bridge.aliases import AliasStore
 from passwords_bridge.alias_editor import AliasEditor
 from passwords_bridge.local_ui import LocalUI
-from passwords_bridge.menu import action_item, alias_item, catalog_menu, menu, validate_action, with_icon
+from passwords_bridge.menu import (action_item, alias_item, catalog_menu, matching_aliases,
+                                   menu, site_query, validate_action, with_icon)
 from passwords_bridge.performance import stats_menu
 
 
@@ -30,7 +31,9 @@ def parse_query(query):
     try:
         parsed = urlsplit(site if "://" in site else "https://" + site)
         host = (parsed.hostname or "").encode("idna").decode("ascii")
-        if parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
+        if (parsed.scheme not in ("http", "https") or parsed.username is not None or
+                parsed.netloc.endswith(':') or parsed.port == 0 or host.endswith('..') or
+                len(host.rstrip('.')) > 253):
             raise ValueError
         labels = host.rstrip(".").split(".")
         if not host or any(not label or len(label) > 63 or
@@ -119,159 +122,135 @@ def _validate_catalog_reply(result):
         raise BridgeError('账号列表响应格式无效。')
 
 
-def _alias_matches(records, needle):
-    matches = [record for record in records if needle.casefold() in
-               (' '.join([record['name'], record['domain'],
-                          record['identity']['username'], record['identity']['title']])).casefold()]
-    exact = [record for record in matches if record['name'].casefold() == needle.casefold()]
-    return exact + [record for record in matches if record not in exact]
-
-
-def show_menu(query, store=None, standalone=False):
-    """Search accounts/aliases to both copy and display a password on screen."""
-    store = store or AliasStore()
-    raw = query.strip()
-    pw_records = [record for record in store.all() if record['identity']['kind'] == 'password']
-    if not raw:
-        items = [alias_item(record, display=True) for record in pw_records]
-        items.append(with_icon({
-            'title': '输入网站或别名以显示密码',
-            'subtitle': '例如 github · 回车复制密码并打开明文浮窗，方便对照手打',
-            'valid': False,
-        }, 'show'))
-        return {'items': items}
-    if raw.startswith('@'):
-        matches = _alias_matches(pw_records, raw.lstrip('@'))
-        if matches:
-            return {'items': [alias_item(record, display=True) for record in matches]}
-        return {'items': [with_icon({'title': '没有匹配的密码别名',
-                                     'subtitle': '验证码别名不支持明文展示',
-                                     'valid': False}, 'alias')]}
-    if raw == 'codes' or raw.startswith('codes '):
-        return {'items': [with_icon({'title': '验证码不支持明文浮窗',
-                                     'subtitle': '请使用 pass codes 或 pcode 直接复制验证码',
-                                     'valid': False}, 'otp')]}
-    candidate = raw.casefold()
-    names = [record['name'].casefold() for record in pw_records]
-    if candidate and any(name.startswith(candidate) for name in names):
-        items = [alias_item(record, display=True) for record in _alias_matches(pw_records, raw)]
-        if candidate not in names:
-            parsed = catalog_query(raw)
-            if parsed is not None and parsed[2] == 'password':
-                search_action = ('search_show', parsed[0]) if standalone else ('search', 'show ' + parsed[0])
-                items.append(action_item('查找网站 ' + parsed[0], '回车查询并显示这个网站的密码',
-                                         search_action[0], icon='search', query=search_action[1]))
-        return {'items': items}
-    parsed = catalog_query(raw)
-    if parsed is None:
-        matches = _alias_matches(pw_records, raw)
-        if matches:
-            return {'items': [alias_item(record, display=True) for record in matches]}
-        return {'items': [with_icon({'title': '继续输入',
-                                     'subtitle': '请输入英文网站简称、域名、HTTP/HTTPS URL 或已保存别名',
-                                     'valid': False}, 'show')]}
-    domain, needle, _ = parsed
-    result = request_catalog(domain, 'password', idle_seconds())
-    if not result.get('ok'):
-        response = {'items': [{'title': result.get('message', '账号读取失败。'),
-                               'subtitle': 'Alfred 中未返回任何密码或验证码值。',
-                               'valid': False}]}
-        if '已有复制操作' in result.get('message', ''):
-            response['rerun'] = .5
-        return response
-    _validate_catalog_reply(result)
-    paired_now = result.get('paired_now', False)
-    if (not result['accounts'] and result['mode'] == 'password' and
-            raw and ' ' not in raw and '.' not in raw and '://' not in raw):
-        response = {'items': [with_icon({
-            'title': '没有找到网站「' + domain + '」',
-            'subtitle': ('若「' + raw[:80] +
-                         '」是条目名称：无网站条目不能由 Apple 接口读取，请先在「密码」中添加网站。'),
-            'valid': False,
-        }, 'search')]}
-    elif result['mode'] != 'password':
-        response = {'items': [with_icon({
-            'title': '没有可显示的密码账号',
-            'subtitle': '此网站只有验证码记录；可用 pass 或 pcode 直接复制验证码。',
-            'valid': False,
-        }, 'otp')]}
-    else:
-        response = catalog_menu(
-            domain, result['accounts'], needle, 'password', False,
-            has_otp=result.get('has_otp'), display=True)
-    if paired_now:
-        response['rerun'] = .2
-        try:
-            if standalone:
-                open_alfred_search(query, keyword_var='showkeyword', default_keyword='pshow')
-            else:
-                open_alfred_search('show ' + query)
-        except BridgeError:
-            pass
-    return response
-
-
-def direct_menu(query, store=None):
-    stripped = query.strip()
-    if stripped == 'stats':
-        return stats_menu(data_dir() / 'session.log')
-    store = store or AliasStore()
-    if stripped == 'show' or stripped.startswith('show '):
-        return show_menu(stripped[4:], store, standalone=False)
-    if local_menu_query(query) or stripped.startswith('@'):
-        return menu(query, store)
-    candidate = stripped.casefold()
-    names = [record['name'].casefold() for record in store.all()]
-    if candidate and any(name.startswith(candidate) for name in names):
-        response = menu(query, store)
-        if candidate not in names:
-            # Alias prefixes stay local. An explicit domain still reaches the
-            # website path, including when a saved alias has the same prefix.
-            parsed = catalog_query(query)
-            if parsed is not None:
-                response['items'].append(action_item(
-                    '查找网站 ' + parsed[0], '回车查询这个网站的账号',
-                    'search', icon='search', query=parsed[0]))
-        return response
-    parsed = catalog_query(query)
-    if parsed is None:
-        return menu(query, store)
+def _website_menu(raw, parsed, display=False, standalone=False):
+    """Keep ordinary and display searches on one metadata and rerun path."""
     domain, needle, mode = parsed
     result = request_catalog(domain, mode, idle_seconds())
     if not result.get('ok'):
         response = {'items': [{'title': result.get('message', '账号读取失败。'),
                                'subtitle': 'Alfred 中未返回任何密码或验证码值。',
                                'valid': False}]}
-        if '已有复制操作' in result.get('message', ''):
+        if result.get('catalog_busy') is True:
+            response['rerun'] = .2
+        elif '已有复制操作' in result.get('message', ''):
             response['rerun'] = .5
         return response
     _validate_catalog_reply(result)
-    paired_now = result.get('paired_now', False)
-    bare_keyword = stripped
     if (not result['accounts'] and result['mode'] == 'password' and
-            bare_keyword and ' ' not in bare_keyword and
-            '.' not in bare_keyword and '://' not in bare_keyword):
+            not result.get('has_otp') and not needle and '.' not in raw and '://' not in raw):
         response = {'items': [with_icon({
             'title': '没有找到网站「' + domain + '」',
-            'subtitle': ('若「' + bare_keyword[:80] +
-                         '」是条目名称：无网站条目不能由 Apple 接口读取，请先在「密码」中添加网站。'),
+            'subtitle': '无网站条目无法查询。请核对域名，或在系统「密码」中添加实际网站。',
             'valid': False,
         }, 'search')]}
+    elif display and result['mode'] != 'password':
+        response = {'items': [with_icon({
+            'title': '没有可显示的密码账号',
+            'subtitle': '此网站只有验证码记录，可用 pass 或 pcode 直接复制。',
+            'valid': False,
+        }, 'otp')]}
     else:
-        response = catalog_menu(
-            domain, result['accounts'], needle, result['mode'], result['fallback'],
-            has_otp=result.get('has_otp'))
-    if paired_now:
-        # Pairing temporarily takes focus away from Alfred. One bounded rerun
-        # refreshes the original query; cached responses do not rerun again.
+        response = catalog_menu(domain, result['accounts'], needle, result['mode'],
+                                result['fallback'], has_otp=result.get('has_otp'), display=display)
+    if result.get('paired_now'):
+        # Pairing can take focus from Alfred. Reopen once, keeping the filter
+        # but dropping pasted URL paths and parameters from the new command.
         response['rerun'] = .2
+        if any(char in raw.split(maxsplit=1)[0] for char in '/?#') or mode == 'otp':
+            raw = ('codes ' if mode == 'otp' else '') + site_query(domain) + (' ' + needle if needle else '')
         try:
-            open_alfred_search(query)
+            if standalone:
+                open_alfred_search(raw, keyword_var='showkeyword', default_keyword='pshow')
+            else:
+                open_alfred_search(('show ' if display else '') + raw)
         except BridgeError:
-            # If Alfred rejects the explicit reopen, its native rerun remains
-            # available without turning a successful lookup into an error.
-            pass
+            pass  # Alfred's native rerun remains available.
     return response
+
+
+def _website_action(domain, display=False, standalone=False):
+    query = ('show ' if display and not standalone else '') + site_query(domain)
+    return action_item('查找网站 ' + domain, '回车查询这个网站的账号',
+                       'search_show' if standalone else 'search', icon='search', query=query)
+
+
+def show_menu(query, store=None, standalone=False):
+    """Search accounts/aliases to both copy and display a password on screen."""
+    raw = query.strip()
+    if raw == 'codes' or raw.startswith('codes '):
+        return {'items': [with_icon({'title': '验证码不支持明文浮窗',
+                                     'subtitle': '请使用 pass codes 或 pcode 直接复制验证码',
+                                     'valid': False}, 'otp')]}
+    parsed = catalog_query(raw)
+    if parsed and ('.' in raw or ' ' in raw or '://' in raw):
+        return _website_menu(raw, parsed, display=True, standalone=standalone)
+    records = (store or AliasStore()).all()
+    passwords = [record for record in records if record['identity']['kind'] == 'password']
+    if not raw:
+        items = [alias_item(record, display=True) for record in passwords]
+        items.append(with_icon({
+            'title': '输入网站或别名以显示密码',
+            'subtitle': '例如 github · 回车复制密码并打开明文浮窗，方便对照手打',
+            'valid': False,
+        }, 'show'))
+        return {'items': items}
+    needle = raw.lstrip('@')
+    candidate = needle.casefold()
+    names = [record['name'].casefold() for record in records]
+    matches = matching_aliases(passwords, needle)
+    if candidate in names and not any(item['name'].casefold() == candidate for item in matches):
+        return {'items': [with_icon({'title': '这是验证码别名',
+                                     'subtitle': '请用 pass @' + needle + ' 直接复制验证码',
+                                     'valid': False}, 'otp')]}
+    if parsed and not any(name.startswith(candidate) for name in names):
+        return _website_menu(raw, parsed, display=True, standalone=standalone)
+    items = [alias_item(record, display=True) for record in matches]
+    if parsed and candidate not in names:
+        items.append(_website_action(parsed[0], display=True, standalone=standalone))
+    if not items:
+        items.append(with_icon({'title': '没有匹配的密码别名' if raw.startswith('@') else '继续输入',
+                                'subtitle': '请输入英文网站简称、域名、HTTP/HTTPS URL 或已保存别名',
+                                'valid': False}, 'show'))
+    return {'items': items}
+
+
+# Keep partially typed local commands from triggering a website lookup or PIN.
+_COMMANDS = {
+    'alias': ('管理别名', 'alias'), 'codes': ('查找验证码', 'otp'),
+    'help': ('帮助与设置', 'help'), 'lock': ('锁定会话', 'lock'),
+    'setup': ('准备密码扩展', 'setup'), 'show': ('显示并复制密码', 'show'),
+    'stats': ('性能统计', 'stats'),
+}
+
+
+def direct_menu(query, store=None):
+    raw = query.strip()
+    if raw == 'stats':
+        return stats_menu(data_dir() / 'session.log')
+    if raw == 'show' or raw.startswith('show '):
+        return show_menu(raw[4:], store)
+    if local_menu_query(raw) or raw.startswith('@'):
+        return menu(raw, store)
+    parsed = catalog_query(raw)
+    if parsed and ('.' in raw or ' ' in raw or '://' in raw):
+        return _website_menu(raw, parsed)
+    store = store or AliasStore()
+    records = store.all()
+    candidate = raw.casefold()
+    names = [record['name'].casefold() for record in records]
+    if parsed is None:
+        return menu(raw, store, records=records)
+    if any(name.startswith(candidate) for name in names):
+        response = menu(raw, store, records=records)
+        if candidate not in names:
+            response['items'].append(_website_action(parsed[0]))
+        return response
+    suggestions = [action_item(title, 'pass ' + command, 'search', icon=icon,
+                               query=command + (' ' if command in ('show', 'codes') else ''))
+                   for command, (title, icon) in _COMMANDS.items() if command.startswith(raw)]
+    if suggestions:
+        return {'items': suggestions + [_website_action(parsed[0])]}
+    return _website_menu(raw, parsed)
 
 
 def start_prewarm():

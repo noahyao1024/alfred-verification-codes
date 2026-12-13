@@ -280,6 +280,31 @@ class FrontendTests(unittest.TestCase):
 
 
 class ResultTests(unittest.TestCase):
+    def test_scope_clear_is_idempotent_but_retried_after_failed_cleanup(self):
+        owned = session.PasswordSession('example.com', 'alice', 'password')
+        with patch.object(owned, 'evaluate', side_effect=[BridgeError('failure'), True, True, True]) as evaluate:
+            with self.assertRaises(BridgeError):
+                owned.clear_scope()
+            owned.clear_scope()
+            owned.clear_scope()
+            self.assertEqual(evaluate.call_count, 2)
+            self.assertEqual((owned.domain, owned.username, owned.mode), ('', '', ''))
+            owned.set_scope('example.com', 'alice', 'otp')
+            owned.clear_scope()
+            self.assertEqual(evaluate.call_count, 4)
+
+    def test_script_filter_does_not_import_setup_or_broker(self):
+        code = '''
+import runpy, sys
+app = runpy.run_path(sys.argv[1])
+assert app['direct_menu']('help')['items']
+assert 'passwords_bridge.broker' not in sys.modules
+assert 'urllib.request' not in sys.modules
+'''
+        with tempfile.TemporaryDirectory() as home:
+            subprocess.run([sys.executable, '-I', '-S', '-c', code, str(ROOT / 'src/apple-passwords.py')],
+                           env=dict(os.environ, HOME=home), check=True, timeout=10)
+
     def test_metadata_listing_uses_native_ghost_search(self):
         owned = session.PasswordSession('example.com', 'alice', 'otp_list')
         with patch.object(owned, 'request', return_value={'data': {'STATUS': 0, 'Entries': []}}) as sender:
@@ -355,7 +380,7 @@ class ExtensionTests(unittest.TestCase):
 
     def test_missing_cache_does_not_auto_download_during_copy(self):
         with patch.object(extension, "archive_path", return_value=Path("/missing-extension-fixture.crx")), \
-             patch.object(extension.urllib.request, "urlopen") as network, self.assertRaises(BridgeError):
+             patch("urllib.request.urlopen") as network, self.assertRaises(BridgeError):
             extension.prepare(Path("unused"))
         network.assert_not_called()
 

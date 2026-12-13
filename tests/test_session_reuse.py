@@ -276,7 +276,8 @@ class ClientDispatchTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == 'darwin', 'Darwin peer credentials required')
 class BrokerIPCTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix='pws-ipc-')
+        # Darwin's sockaddr_un path is limited even when TMPDIR is very long.
+        self.directory = tempfile.TemporaryDirectory(prefix='pws-ipc-', dir='/tmp')
         self.root = Path(self.directory.name)
         self.ready, self.copies, self.instances = threading.Event(), [], []
         self.factory = type('FixtureSession', (FakeSession,), {'instances': self.instances})
@@ -359,13 +360,87 @@ class BrokerIPCTests(unittest.TestCase):
             broker.authorize(dict(request(), v=broker.PROTOCOL, token=info['token']), info['token'], os.geteuid() + 1)
 
     def test_closed_script_filter_socket_is_detected(self):
-        first, second = socket.socketpair()
-        try:
-            self.assertFalse(broker.peer_disconnected(first))
-            second.close()
-            self.assertTrue(broker.peer_disconnected(first))
-        finally:
-            first.close()
+        entered, cancelled = threading.Event(), threading.Event()
+        def wait_for_disconnect(session, kind):
+            entered.set()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    session.guard()
+                except broker.RequestCancelled:
+                    cancelled.set()
+                    raise
+                time.sleep(.01)
+            raise AssertionError('filter disconnect was not observed')
+        with patch.object(self.factory, 'entries', wait_for_disconnect, create=True):
+            client.rpc(request(), self.root)  # already paired, no PIN in progress
+            packet = dict(op='catalog', domain='example.com', mode='password', idle_seconds=300)
+            with socket.socket(socket.AF_UNIX) as caller:
+                caller.connect(str(self.root / 'session.sock'))
+                token = client.metadata(self.root)['token']
+                caller.sendall(json.dumps(dict(packet, v=broker.PROTOCOL, token=token)).encode() + b'\n')
+                self.assertTrue(entered.wait(2))
+                busy = client.rpc(packet, self.root)
+                self.assertFalse(busy['ok'])
+                self.assertTrue(busy['catalog_busy'])
+            self.assertTrue(cancelled.wait(2))
+        self.assertEqual(len(self.copies), 1)
+
+    def test_sequential_requests_do_not_lose_completion_or_keep_the_slot_busy(self):
+        for _ in range(20):
+            self.assertTrue(client.rpc(request(), self.root)['ok'])
+        self.assertEqual(len(self.copies), 20)
+        self.assertFalse(client.rpc({'op': 'status'}, self.root)['busy'])
+        self.assertEqual(len(self.instances), 1)
+        self.assertEqual(self.instances[0].pairs, 1)
+
+    def test_log_writes_are_immediate_private_and_allowlisted(self):
+        path = self.root / 'session.log'
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'session.log'
+            path.write_text('x' * 65537)
+            logger = broker.EventLogger(Path(root))
+            try:
+                logger('perf|catalog_reply|8')
+                logger('perf|catalog_total|9 UNEXPECTED')
+                logger('unexpected-user-data')
+                self.assertRegex(path.read_text(), r'^\d+ perf catalog_reply 8\n$')
+                self.assertTrue(path.with_suffix('.log.1').is_file())
+                self.assertFalse(os.get_inheritable(logger.fd))
+            finally:
+                logger.close()
+            self.assertIsNone(logger.fd)
+
+    def test_large_catalog_is_bounded_without_copy_errors_or_plaintext(self):
+        def entries(session, kind):
+            if kind == 'password_list':
+                return [{'USR': f'user-{i}', 'customTitle': '工作' * 50, 'PWD': 'FAKE-SECRET'}
+                        for i in range(1000)]
+            return []
+        packet = dict(op='catalog', domain='example.com', mode='password', idle_seconds=300)
+        with patch.object(self.factory, 'entries', entries, create=True):
+            result = client.rpc(packet, self.root)
+            self.assertEqual(len(result['accounts']), 1000)
+            data = json.dumps(result, ensure_ascii=False)
+            self.assertGreater(len(data.encode()), client.MAX_REPLY)
+            self.assertNotIn('FAKE-SECRET', data)
+            with patch.object(client, 'MAX_CATALOG_REPLY', 128):
+                with self.assertRaisesRegex(BridgeError, '账号列表过大') as error:
+                    client.rpc(packet, self.root)
+                self.assertNotIn('剪贴板', str(error.exception))
+        self.assertEqual(self.copies, [])
+
+    def test_old_broker_is_retired_once_before_new_operations(self):
+        current = client.metadata(self.root)
+        previous = dict(current)
+        del previous['catalog_wakeup_v1']
+        with patch.object(client, 'data_dir', return_value=self.root), \
+             patch.object(client, 'metadata', side_effect=[previous, current]), \
+             patch.object(client, 'lock_session', return_value={'ok': True}) as lock:
+            client.retire_incompatible_broker()
+            client.retire_incompatible_broker()
+        lock.assert_called_once_with()
 
     def test_no_raw_read_or_eval_endpoint(self):
         for op in ('read', 'eval', 'save'):

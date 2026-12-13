@@ -174,7 +174,11 @@ class NativeBridgeTests(unittest.TestCase):
             finally:
                 if browser.proc.poll() is None:
                     browser.proc.terminate()
-                    browser.proc.wait(timeout=5)
+                    try:
+                        browser.proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        browser.proc.kill()
+                        browser.proc.wait(timeout=5)
                 os.close(browser.read_fd)
                 browser.read_fd = None
 

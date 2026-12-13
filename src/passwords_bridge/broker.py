@@ -22,13 +22,13 @@ from .extension import data_dir
 from .performance import format_log_event, performance_event
 from .screen import LockMonitor
 from .session import CredentialLookupError, PasswordSession
-from .aliases import AliasStore, alias_name
+from .aliases import AliasStore
+from .protocol import (FEATURES, MAX_PACKET, PROTOCOL, validate_catalog, validate_copy,
+                       validate_login, validate_select, validate_warm)
 
 
-PROTOCOL = 1
 DEFAULT_IDLE = 1800
 MAX_LIFETIME = 1800
-MAX_PACKET = 16384
 CATALOG_TTL = MAX_LIFETIME
 
 
@@ -42,84 +42,6 @@ class RequestCancelled(BridgeError):
 
 class WarmSessionRequestCancelled(RequestCancelled):
     """A stale prefix query ended after producing a reusable browser session."""
-
-
-def validate_copy(request):
-    if set(request) != {'op', 'mode', 'domain', 'username', 'clear_after', 'idle_seconds'}:
-        raise BridgeError('复制请求格式无效。')
-    if request['op'] != 'copy' or request['mode'] not in ('password', 'otp'):
-        raise BridgeError('不支持的复制类型。')
-    domain, username = request['domain'], request['username']
-    if not isinstance(domain, str) or not domain.isascii() or not 1 <= len(domain) <= 253:
-        raise BridgeError('网站域名无效。')
-    for label in domain.split('.'):
-        if (not label or len(label) > 63 or not label[0].isalnum() or not label[-1].isalnum() or
-                any(not (char.isalnum() or char == '-') for char in label)):
-            raise BridgeError('网站域名无效。')
-    if not isinstance(username, str) or len(username) > 1024 or any(ord(c) < 32 for c in username):
-        raise BridgeError('用户名无效。')
-    for key, low, high in (('clear_after', 0, 86400), ('idle_seconds', 30, 1800)):
-        if type(request[key]) is not int or not low <= request[key] <= high:
-            raise BridgeError('会话或剪贴板时长超出允许范围。')
-    return request
-
-
-def validate_login(request):
-    keys = {'op', 'domain', 'username', 'alias', 'save_alias', 'clear_after', 'idle_seconds', 'display', 'display_seconds'}
-    if set(request) != keys or request['op'] != 'login':
-        raise BridgeError('账号查询请求格式无效。')
-    if not isinstance(request['alias'], str) or not isinstance(request['save_alias'], str):
-        raise BridgeError('别名参数无效。')
-    if request['alias']:
-        alias_name(request['alias'])
-        if request['domain'] or request['username'] or request['save_alias']:
-            raise BridgeError('别名查询不能同时指定其他账号。')
-    else:
-        validate_copy({key: request[key] for key in ('domain', 'username', 'clear_after', 'idle_seconds')} |
-                      {'op': 'copy', 'mode': 'password'})
-    if request['save_alias']:
-        alias_name(request['save_alias'])
-    if (type(request['display']) is not bool or type(request['display_seconds']) is not int or
-            not 10 <= request['display_seconds'] <= 180):
-        raise BridgeError('显示设置无效。')
-    # Alias requests still need the same numeric limits as ordinary copies.
-    for key, low, high in (('clear_after', 0, 86400), ('idle_seconds', 30, 1800)):
-        if type(request[key]) is not int or not low <= request[key] <= high:
-            raise BridgeError('会话或剪贴板时长无效。')
-    return request
-
-
-def validate_catalog(request):
-    if set(request) != {'op', 'mode', 'domain', 'idle_seconds'} or request['op'] != 'catalog':
-        raise BridgeError('账号列表请求格式无效。')
-    if request['mode'] not in ('password', 'otp'):
-        raise BridgeError('账号列表类型无效。')
-    validate_copy({'op': 'copy', 'mode': 'password', 'domain': request['domain'],
-                   'username': '', 'clear_after': 0, 'idle_seconds': request['idle_seconds']})
-    return request
-
-
-def validate_warm(request):
-    if (set(request) != {'op', 'idle_seconds'} or request['op'] != 'warm' or
-            type(request['idle_seconds']) is not int or not 30 <= request['idle_seconds'] <= 1800):
-        raise BridgeError('预热请求格式无效。')
-    return request
-
-
-def validate_select(request):
-    keys = {'op', 'domain', 'identity', 'clear_after', 'idle_seconds', 'display', 'display_seconds'}
-    if set(request) != keys or request['op'] not in ('select', 'select_otp'):
-        raise BridgeError('账号选择请求格式无效。')
-    validate_copy({'op': 'copy', 'mode': 'password', 'domain': request['domain'],
-                   'username': '', 'clear_after': request['clear_after'],
-                   'idle_seconds': request['idle_seconds']})
-    from .accounts import validate_identity
-    request = dict(request)
-    request['identity'] = validate_identity(request['identity'])
-    if (type(request['display']) is not bool or type(request['display_seconds']) is not int or
-            not 10 <= request['display_seconds'] <= 180):
-        raise BridgeError('显示设置无效。')
-    return request
 
 
 class SessionManager:
@@ -164,21 +86,34 @@ class SessionManager:
         self.clear_cache()
         return False
 
-    def get_cached_password(self, identity):
+    def get_cached_password(self, domain, identity):
         from .accounts import Account, identity_key
-        key = identity_key(identity)
+        key = (domain, identity_key(identity))
         if key not in self.password_cache or not self.cache_session_valid():
             return None
         return Account(dict(identity), self.password_cache[key])
 
-    def put_cached_password(self, account):
+    def put_cached_password(self, domain, account):
         from .accounts import identity_key
         if account.kind == 'password' and account.value and not account.duplicate:
-            self.password_cache[identity_key(account.identity)] = account.value
+            self.password_cache[domain, identity_key(account.identity)] = account.value
 
-    def drop_cached_password(self, identity):
+    def drop_cached_password(self, domain, identity):
         from .accounts import identity_key
-        self.password_cache.pop(identity_key(identity), None)
+        self.password_cache.pop((domain, identity_key(identity)), None)
+
+    def _prune_passwords(self, domain, accounts):
+        """A newer full catalog supersedes stale or ambiguous alias bindings."""
+        from .accounts import identity_key
+        if self.password_cache:
+            unique = {identity_key(item.identity) for item in accounts if not item.duplicate}
+            for key in list(self.password_cache):
+                if key[0] == domain and key[1] not in unique:
+                    del self.password_cache[key]
+        # The legacy copy endpoint has no identity to revalidate.
+        for key in list(self.copy_cache):
+            if key[0] == domain:
+                del self.copy_cache[key]
 
     def start_session(self, domain='', username='', mode='password_list'):
         if self.session is None:
@@ -439,8 +374,25 @@ class SessionManager:
             otp_known = False
         return pw_accounts, otp_accounts, otp_known, paired_now
 
+    def store_otp_catalog(self, domain, codes):
+        """Update both listings after a full site lookup, including recovery."""
+        otp = (self.clock(), 'otp', codes, bool(codes))
+        self.catalog_cache[domain, 'otp'] = otp
+        cached = self.catalog_cache.get((domain, 'password'))
+        if cached is None:
+            return
+        stamp, mode, accounts, _ = cached
+        if mode == 'otp' or not accounts:
+            self.catalog_cache[domain, 'password'] = otp if codes else (stamp, 'password', [], False)
+            return
+        # A matching username makes the action available. Site/factor checks
+        # are still mandatory in fresh_code before any code can be copied.
+        users = {code.username for code in codes}
+        for account in accounts:
+            account.has_otp = account.username in users
+        self.catalog_cache[domain, 'password'] = (stamp, 'password', accounts, bool(codes))
+
     def catalog(self, request):
-        from .accounts import otp_matches
         request = validate_catalog(request)
         self.guard()
         self.busy = True
@@ -451,59 +403,33 @@ class SessionManager:
         paired_now = False
         self.catalog_pairing_committed = False
         try:
-            key = (request['domain'], request['mode'])
+            domain = request['domain']
+            key = (domain, request['mode'])
             cached = self.catalog_cache.get(key)
             if (cached and self.clock() - cached[0] <= CATALOG_TTL and
                     self.cache_session_valid()):
                 self.log('catalog_cache_hit')
-                site_has_otp = cached[3] if len(cached) > 3 else True
-                return {'ok': True, 'mode': cached[1],
-                        'accounts': self._public_accounts(cached[2]),
-                        'fallback': request['mode'] == 'password' and cached[1] == 'otp',
-                        'has_otp': site_has_otp,
-                        'paired_now': False}
-            if request['mode'] == 'otp':
+            elif request['mode'] == 'otp':
                 used_scope = True
-                accounts, paired_now = self._metadata_accounts(request['domain'], 'otp')
+                codes, paired_now = self._metadata_accounts(domain, 'otp')
                 used_scope = False
-                site_has_otp = bool(accounts)
-                now = self.clock()
-                self.catalog_cache[(request['domain'], 'otp')] = (
-                    now, 'otp', accounts, site_has_otp)
-                return {'ok': True, 'mode': 'otp',
-                        'accounts': self._public_accounts(accounts),
-                        'fallback': False, 'has_otp': site_has_otp,
-                        'paired_now': paired_now}
-            used_scope = True
-            pw_accounts, otp_accounts, otp_known, paired_now = self._metadata_catalog(
-                request['domain'])
-            used_scope = False
-            if otp_known:
-                for account in pw_accounts:
-                    account.has_otp = bool(otp_matches(account, otp_accounts))
-                site_has_otp = bool(otp_accounts)
+                self.store_otp_catalog(domain, codes)
             else:
-                for account in pw_accounts:
-                    account.has_otp = True
-                site_has_otp = True
-            # Keep an entirely empty lookup in password mode: reporting it as
-            # an OTP result makes a missing website look like a code-only
-            # search and hides the actual website-scoped API boundary.
-            if pw_accounts:
-                mode, accounts = 'password', pw_accounts
-            elif otp_accounts:
-                mode, accounts = 'otp', otp_accounts
-            else:
-                mode, accounts = 'password', []
-            now = self.clock()
-            if otp_known:
-                self.catalog_cache[(request['domain'], 'otp')] = (
-                    now, 'otp', otp_accounts, site_has_otp)
-            cached = (now, mode, accounts, site_has_otp)
-            self.catalog_cache[key] = cached
-            self.catalog_cache[(request['domain'], mode)] = cached
+                used_scope = True
+                passwords, codes, known, paired_now = self._metadata_catalog(domain)
+                used_scope = False
+                self._prune_passwords(domain, passwords)
+                # Unknown OTP presence keeps the lookup action available. Only
+                # a confirmed nonempty OTP-only list should switch the mode.
+                self.catalog_cache[key] = (self.clock(), 'password', passwords, True)
+                if known:
+                    self.store_otp_catalog(domain, codes)
+                else:
+                    self.catalog_cache.pop((domain, 'otp'), None)
+            _, mode, accounts, site_has_otp = self.catalog_cache[key]
             return {'ok': True, 'mode': mode, 'accounts': self._public_accounts(accounts),
-                    'fallback': mode == 'otp', 'has_otp': site_has_otp,
+                    'fallback': request['mode'] == 'password' and mode == 'otp',
+                    'has_otp': site_has_otp,
                     'paired_now': paired_now}
         except WarmSessionRequestCancelled:
             warm_cancel = True
@@ -629,20 +555,12 @@ def authorize(message, token, uid):
 def send_result(connection, result):
     try:
         connection.settimeout(1)
-        connection.sendall(json.dumps(result, ensure_ascii=False).encode() + b'\n')
+        connection.sendall(json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode() + b'\n')
+        return True
     except OSError:
-        pass
+        return False
     finally:
         connection.close()
-
-
-def peer_disconnected(connection):
-    try:
-        if not select.select([connection], [], [], 0)[0]:
-            return False
-        return connection.recv(1, socket.MSG_PEEK) == b''
-    except OSError:
-        return True
 
 
 def metadata_write(root, token):
@@ -650,33 +568,40 @@ def metadata_write(root, token):
     try:
         with os.fdopen(fd, 'w') as stream:
             json.dump({'v': PROTOCOL, 'pid': os.getpid(), 'token': token,
-                       'interactive': True, 'lazy_otp': True, 'lazy_passwords': True,
-                       'credential_cache': True, 'alfred_catalog': True,
-                       'performance_v1': True, 'native_ready_v1': True,
-                       'prewarm_v1': True, 'quick_actions_v1': True,
-                       'pair_rerun_v1': True, 'cache_validation_v1': True,
-                       'otp_presence_v1': True, 'metadata_resilience_v1': True}, stream)
+                       **dict.fromkeys(FEATURES, True)}, stream)
         os.replace(temporary, root / 'session.json')
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
-def event_logger(root):
-    path = root / 'session.log'
-    if path.exists() and path.stat().st_size > 65536:
-        os.replace(path, root / 'session.log.1')
-    def log(event):
-        # The formatter accepts only fixed event names or allowlisted phase + integer-ms records.
-        payload = format_log_event(event)
-        if payload is None:
-            return
+class EventLogger:
+    """One private append descriptor per broker, one unbuffered write per event."""
+
+    def __init__(self, root):
+        self.fd = None
+        path = root / 'session.log'
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, 'a') as stream:
-                stream.write(str(int(time.time())) + ' ' + payload + '\n')
+            if path.exists() and path.lstat().st_size > 65536:
+                os.replace(path, root / 'session.log.1')
+            self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT |
+                              os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            if not stat.S_ISREG(os.fstat(self.fd).st_mode):
+                self.close()
         except OSError:
-            pass
-    return log
+            self.close()
+
+    def __call__(self, event):
+        payload = format_log_event(event)
+        if payload is None or self.fd is None:
+            return
+        with contextlib.suppress(OSError):
+            os.write(self.fd, f'{int(time.time())} {payload}\n'.encode('ascii'))
+
+    def close(self):
+        if self.fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
+            self.fd = None
 
 
 def perform(manager, request):
@@ -710,9 +635,10 @@ def serve(root=None, monitor_factory=LockMonitor, session_factory=PasswordSessio
         os.close(lock)
         return 0
     listener = monitor = manager = executor = future = pending = active_operation = None
+    completion = None
     socket_path = root / 'session.sock'
     owned_socket = False
-    log = event_logger(root)
+    log = EventLogger(root)
     try:
         monitor = monitor_factory()
         manager = SessionManager(monitor, session_factory, copier, log=log,
@@ -730,24 +656,39 @@ def serve(root=None, monitor_factory=LockMonitor, session_factory=PasswordSessio
         token = secrets.token_hex(32)
         metadata_write(root, token)
         executor = ThreadPoolExecutor(max_workers=1)
+        # One worker, one outstanding request. Only a wakeup byte crosses this
+        # private pipe. The listener thread still owns replies and stop/status.
+        completion = os.pipe()
         log('started')
         log(performance_event('broker_startup', serve_started))
         if ready:
             ready.set()
         while True:
-            if future is not None and future.done():
-                send_result(pending, future.result())
-                pending = future = None
-                active_operation = None
-                manager.request_cancelled.clear()
-            elif (future is not None and pending is not None and
-                  not manager.request_cancelled.is_set() and peer_disconnected(pending)):
-                manager.request_cancelled.set()
             if future is None:
                 manager.tick()
             if manager.cancelled.is_set() or manager.expired:
                 break
-            if not select.select([listener], [], [], 0.1)[0]:
+            # Retain the safety heartbeat, but never wait for its next tick to
+            # deliver a completed request. Free the slot before accepting more.
+            readers = [listener, completion[0]]
+            if pending is not None and not manager.request_cancelled.is_set():
+                readers.append(pending)
+            readable = select.select(readers, [], [], 0.1)[0]
+            if completion[0] in readable:
+                os.read(completion[0], 1)
+                result = future.result()
+                delivered = send_result(pending, result)
+                if active_operation == 'catalog' and delivered and result.get('ok'):
+                    manager.record_performance('catalog_reply', submitted)
+                result = None
+                pending = future = active_operation = None
+                manager.request_cancelled.clear()
+                continue
+            if pending in readable:
+                # One request per connection. EOF (Alfred replaced the filter)
+                # or extra input cancels it. Never poll a disconnected socket.
+                manager.request_cancelled.set()
+            if listener not in readable:
                 continue
             connection, _ = listener.accept()
             try:
@@ -765,6 +706,10 @@ def serve(root=None, monitor_factory=LockMonitor, session_factory=PasswordSessio
                                   'warm': validate_warm}
                     request = validators[request['op']](request)
                     if future is not None:
+                        if active_operation == request['op'] == 'catalog':
+                            send_result(connection, {'ok': False, 'catalog_busy': True,
+                                                     'message': '正在更新账号列表…'})
+                            continue
                         if active_operation == 'warm':
                             if request['op'] == 'warm':
                                 send_result(connection, {'ok': True, 'message': '浏览器正在预热。'})
@@ -776,7 +721,9 @@ def serve(root=None, monitor_factory=LockMonitor, session_factory=PasswordSessio
                     manager.request_cancelled.clear()
                     pending = connection
                     active_operation = request['op']
+                    submitted = manager.perf_clock()
                     future = executor.submit(perform, manager, request)
+                    future.add_done_callback(lambda _: os.write(completion[1], b'\0'))
                 else:
                     raise BridgeError('不支持的会话操作。')
             except BridgeError as error:
@@ -795,6 +742,9 @@ def serve(root=None, monitor_factory=LockMonitor, session_factory=PasswordSessio
             listener.close()
         if executor:
             executor.shutdown(wait=True)
+        if completion:
+            for fd in completion:
+                os.close(fd)
         if pending:
             send_result(pending, {'ok': False, 'message': '会话已关闭。'})
         if manager:
@@ -807,5 +757,6 @@ def serve(root=None, monitor_factory=LockMonitor, session_factory=PasswordSessio
             socket_path.unlink(missing_ok=True)
             (root / 'session.json').unlink(missing_ok=True)
         log('stopped')
+        log.close()
         os.close(lock)
     return 0

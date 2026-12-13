@@ -13,8 +13,6 @@ import stat
 import struct
 import tempfile
 import urllib.parse
-import urllib.request
-import zipfile
 
 from .browser import BridgeError
 
@@ -48,6 +46,8 @@ def setup():
     if destination.exists():
         verify(destination.read_bytes())
         return
+    # Ordinary Script Filter launches never download or unpack the extension.
+    import urllib.request
     query = urllib.parse.urlencode({"response": "redirect", "prodversion": "150.0.0.0",
                                    "acceptformat": "crx3",
                                    "x": "id=" + EXTENSION_ID + "&installsource=ondemand&uc"})
@@ -70,6 +70,8 @@ def setup():
 
 
 def extract(data, destination):
+    import zipfile
+
     verify(data)
     if data[:4] != b"Cr24" or len(data) < 12 or struct.unpack("<I", data[4:8])[0] != 3:
         raise BridgeError("扩展文件格式不受支持。")

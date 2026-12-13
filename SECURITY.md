@@ -1,10 +1,10 @@
-# Security scope of version 0.8.14
+# Security scope of version 0.8.15
 
 This edition keeps pairing briefly so consecutive password/OTP copies do not each
 require a PIN. This intentionally retains authorization longer than 0.6.
 It is not an independently audited password manager or a cryptographic rewrite.
 
-| Boundary | Version 0.8.14 behavior |
+| Boundary | Version 0.8.15 behavior |
 | --- | --- |
 | Browser control | Inherited anonymous CDP pipes; no TCP debugging listener |
 | Session lifetime | 30 minutes idle by default (30–1800 seconds configurable), at most 30 minutes total |
@@ -67,6 +67,18 @@ Existing nonempty source bindings remain specific.
 Domain-keyed OTP caches contain the full website catalogue, never one alias's
 username-filtered result. Optional malformed OTP metadata leaves presence
 unknown rather than falsely absent. Invalid-session replies remain fatal.
+
+Password cache keys include the requested domain and the full account identity.
+A fresh website catalog evicts cached identities that disappeared or became
+ambiguous. Changes in Passwords can remain invisible until a refresh or
+session expiry. The OTP username index controls only whether to offer the
+action. Exact site and factor checks still apply at selection. A cancelled or
+expired pairing cannot trigger a metadata fallback to a value read.
+
+The broker's completion pipe carries one wakeup byte per operation. Only the
+listener sends the reply. The client caps catalog replies at 2 MiB and other
+replies at 256 KiB. The append-only log descriptor is private to the broker
+and closes at shutdown. Its allowlist applies to each write.
 
 Native replies identify a command rather than a unique request. On timeout,
 delivery/encryption failure, undecodable replies, or a native invalid-session

@@ -10,8 +10,13 @@ import sys
 import time
 
 from .browser import BridgeError
-from .broker import PROTOCOL, validate_catalog, validate_copy, validate_login, validate_select, validate_warm
+from .protocol import (FEATURES, MAX_PACKET, PROTOCOL, validate_catalog, validate_copy,
+                       validate_login, validate_select, validate_warm)
 from .extension import data_dir
+
+
+MAX_CATALOG_REPLY = 2 * 1024 * 1024
+MAX_REPLY = 256 * 1024
 
 
 class Unavailable(Exception):
@@ -54,19 +59,31 @@ def rpc(request, root=None, expected_token=None, return_token=False):
         # The broker's 30-minute lifetime cap still bounds the entire interaction.
         connection.settimeout(1860 if request.get('op') in ('login', 'catalog', 'select', 'select_otp') else 180)
         packet = dict(request, v=PROTOCOL, token=info['token'])
-        connection.sendall(json.dumps(packet).encode() + b'\n')
-        reply = b''
-        while b'\n' not in reply:
-            part = connection.recv(4096)
-            if not part or len(reply) + len(part) > 262144:
+        wire = json.dumps(packet, ensure_ascii=False, separators=(',', ':')).encode() + b'\n'
+        if len(wire) > MAX_PACKET:
+            raise BridgeError('本地请求过大。')
+        connection.sendall(wire)
+        catalog = request.get('op') == 'catalog'
+        limit = MAX_CATALOG_REPLY if catalog else MAX_REPLY
+        reply = bytearray()
+        while True:
+            part = connection.recv(min(65536, limit + 1 - len(reply)))
+            if not part or len(reply) + len(part) > limit:
+                if catalog:
+                    raise BridgeError('账号列表过大。' if part else '账号查询连接已中断，请重试。')
                 raise BridgeError('会话连接中断，结果未确认；请先检查剪贴板。')
-            reply += part
-        result = json.loads(reply.split(b'\n', 1)[0])
+            chunk, newline, _ = part.partition(b'\n')
+            reply.extend(chunk)
+            if newline:
+                break
+        result = json.loads(reply)
         if not isinstance(result, dict) or type(result.get('ok')) is not bool:
             raise BridgeError('会话响应格式无效。')
         return (result, info['token']) if return_token else result
     except (socket.timeout, ConnectionResetError, BrokenPipeError):
         # Never retry after transmitting a copy: it may already have happened.
+        if request.get('op') == 'catalog':
+            raise BridgeError('账号查询连接已中断，请重试。') from None
         raise BridgeError('操作结果未确认，请先检查剪贴板后再重试。') from None
     finally:
         connection.close()
@@ -112,11 +129,7 @@ def retire_incompatible_broker():
     """Replace a pre-catalog broker before sending a new protocol operation."""
     try:
         info = metadata(data_dir())
-        if (not info.get('alfred_catalog') or not info.get('performance_v1') or
-                not info.get('native_ready_v1') or not info.get('prewarm_v1') or
-                not info.get('quick_actions_v1') or not info.get('pair_rerun_v1') or
-                not info.get('cache_validation_v1') or not info.get('otp_presence_v1') or
-                not info.get('metadata_resilience_v1')):
+        if not all(info.get(feature) is True for feature in FEATURES):
             result = lock_session()
             if not result['ok']:
                 raise BridgeError(result['message'])
