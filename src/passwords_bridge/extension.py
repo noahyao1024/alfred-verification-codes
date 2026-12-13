@@ -18,8 +18,13 @@ from .browser import BridgeError
 
 
 EXTENSION_ID = "pejdijmoenmkgeppbflobdenhhabjlaj"
-VERSION = "3.4.0"
-SHA256 = "610ddd342cab1f66c317da9a24206839829a7ba10376afbb21c94781c3d84f26"
+VERSION = "3.4.1"
+# Setup targets the current release only. Existing installations can continue
+# to use the previous verified archive offline until setup is run explicitly.
+ARCHIVE_DIGESTS = {
+    VERSION: "d0d3319212c0850c8b3005ca66dd1406fdf1e84b06645bb4750c68b03582d13f",
+    "3.4.0": "610ddd342cab1f66c317da9a24206839829a7ba10376afbb21c94781c3d84f26",
+}
 MAX_ARCHIVE = 4 * 1024 * 1024
 NATIVE_MANIFEST = Path("/Library/Google/Chrome/NativeMessagingHosts/com.apple.passwordmanager.json")
 
@@ -31,20 +36,25 @@ def data_dir():
     return root
 
 
-def archive_path():
-    return data_dir() / ("icloud-passwords-" + VERSION + ".crx")
+def archive_path(version=VERSION):
+    return data_dir() / ("icloud-passwords-" + version + ".crx")
 
 
-def verify(data):
-    if len(data) > MAX_ARCHIVE or hashlib.sha256(data).hexdigest() != SHA256:
+def verify(data, version=VERSION):
+    if len(data) > MAX_ARCHIVE or hashlib.sha256(data).hexdigest() != ARCHIVE_DIGESTS.get(version):
         raise BridgeError("扩展校验失败。当前版本不接受变更后的扩展；请更新 workflow 后重新准备。")
     return data
+
+
+def read_archive(path):
+    with path.open('rb') as stream:
+        return stream.read(MAX_ARCHIVE + 1)
 
 
 def setup():
     destination = archive_path()
     if destination.exists():
-        verify(destination.read_bytes())
+        verify(read_archive(destination))
         return
     # Ordinary Script Filter launches never download or unpack the extension.
     import urllib.request
@@ -69,10 +79,10 @@ def setup():
         Path(temporary).unlink(missing_ok=True)
 
 
-def extract(data, destination):
+def extract(data, destination, version=VERSION):
     import zipfile
 
-    verify(data)
+    verify(data, version)
     if data[:4] != b"Cr24" or len(data) < 12 or struct.unpack("<I", data[4:8])[0] != 3:
         raise BridgeError("扩展文件格式不受支持。")
     offset = 12 + struct.unpack("<I", data[8:12])[0]
@@ -90,7 +100,7 @@ def extract(data, destination):
     except (ValueError, zipfile.BadZipFile):
         raise BridgeError("扩展压缩包无效。") from None
     manifest = json.loads((destination / "manifest.json").read_text())
-    if manifest.get("version") != VERSION or manifest.get("background", {}).get("service_worker") != "background.js":
+    if manifest.get("version") != version or manifest.get("background", {}).get("service_worker") != "background.js":
         raise BridgeError("扩展版本或入口与已验证版本不一致。")
     # The original Apple crypto is left intact. Only the small MIT bridge is appended.
     config = {"statusOk": 0, "statusInvalidParam": 2, "statusInvalidSession": 9,
@@ -136,7 +146,10 @@ globalThis.__passwordsNativeGeneration=0;
 
 
 def prepare(destination):
-    archive = archive_path()
-    if not archive.exists():
-        raise BridgeError("请先在 Alfred 运行 pwsetup，准备已固定版本的官方扩展。")
-    extract(archive.read_bytes(), Path(destination))
+    for version in ARCHIVE_DIGESTS:
+        archive = archive_path(version)
+        if archive.exists():
+            # Never fall back after a verification error on the preferred file.
+            extract(read_archive(archive), Path(destination), version)
+            return
+    raise BridgeError("请先在 Alfred 运行 pwsetup，准备已固定版本的官方扩展。")

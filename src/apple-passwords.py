@@ -344,6 +344,20 @@ def interactive(action):
 
 
 def run(mode, query):
+    if mode == '--local-otp':
+        # Use the standalone keychain store only when explicitly selected by
+        # the otp keyword. Never display a value or start a browser session.
+        from passwords_bridge.clipboard import copy_secret
+        from totp import load, code_for
+        if not query:
+            raise BridgeError('请选择本地验证码账号。')
+        seconds = clear_seconds()
+        try:
+            value = code_for(load(query))
+        except (SystemExit, OSError, ValueError, ArithmeticError):
+            raise BridgeError('无法读取本地验证码，请检查钥匙串和账号设置。') from None
+        copy_secret(value, seconds)
+        return True, '验证码已复制。'
     if mode not in ("password", "otp", "pair", "lock"):
         raise BridgeError("不支持的操作。")
     if mode == "pair":

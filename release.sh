@@ -7,15 +7,16 @@ cd "$(dirname "$0")"
 : "${GH_USER:?Set GH_USER to your GitHub username}"
 : "${AUTHOR:?Set AUTHOR to your name}"
 REPO="${REPO:-alfred-verification-codes}"
-VERSION="${VERSION:-0.8.14}"
 NAME="Passwords Quick Copy"
 DESCRIPTION="Alfred workflow to copy Apple Passwords passwords and verification codes"
 
-echo "Building $VERSION with GH_USER=$GH_USER AUTHOR=$AUTHOR"
-# VERSION must be exported: build_plist.py reads it, and without it the bundle
-# would claim a different version from the tag it ships under.
-export GH_USER AUTHOR REPO VERSION
+echo "Building with GH_USER=$GH_USER AUTHOR=$AUTHOR"
+export GH_USER AUTHOR REPO
 ./build.sh
+# The built workflow is the single source of truth, including VERSION overrides.
+VERSION="$(python3 -c 'import plistlib, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as package:
+    print(plistlib.loads(package.read("info.plist"))["version"])' "dist/$NAME.alfredworkflow")"
 
 if [ ! -d .git ]; then
   git init -q

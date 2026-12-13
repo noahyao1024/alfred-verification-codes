@@ -370,13 +370,109 @@ class ClipboardTests(unittest.TestCase):
         timer.assert_not_called()
 
 
+class StandaloneOTPTests(unittest.TestCase):
+    def test_copy_uses_protected_clipboard_without_showing_code_or_pairing(self):
+        output = io.StringIO()
+        with patch('totp.load', return_value='FIXTURE-SEED') as load, \
+             patch('totp.code_for', return_value='012345') as generate, \
+             patch.object(clipboard, 'copy_secret') as copy, \
+             patch.object(app, 'request_copy') as apple, \
+             patch.dict(os.environ, {'CLEAR_CLIPBOARD_AFTER': '30', 'SHOW_SECRETS': '1'}), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            self.assertEqual(app.main(['--local-otp', 'fixture']), 0)
+        load.assert_called_once_with('fixture')
+        generate.assert_called_once_with('FIXTURE-SEED')
+        copy.assert_called_once_with('012345', 30)
+        apple.assert_not_called()
+        self.assertEqual(output.getvalue().strip(), '验证码已复制。')
+
+    def test_copy_failure_redacts_keychain_and_parser_errors(self):
+        for error in (ValueError('FIXTURE-SEED'), SystemExit('FIXTURE-SEED')):
+            output = io.StringIO()
+            with patch('totp.load', side_effect=error), patch.object(clipboard, 'copy_secret') as copy, \
+                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                self.assertEqual(app.main(['--local-otp', 'fixture']), 1)
+            copy.assert_not_called()
+            self.assertNotIn('FIXTURE-SEED', output.getvalue())
+
+    def test_failed_keychain_save_never_prints_seed_or_updates_index(self):
+        import totp
+        failed = subprocess.CompletedProcess([], 1, b'', b'FIXTURE-SEED')
+        with patch.object(totp, 'code_for'), patch.object(totp, 'index_save') as save, \
+             patch.object(totp.subprocess, 'run', return_value=failed), \
+             patch.object(sys, 'stdin', io.StringIO('FIXTURE-SEED')), \
+             patch.object(sys, 'argv', ['totp.py', '--store', 'fixture']), \
+             self.assertRaises(SystemExit) as error:
+            totp.main()
+        self.assertNotIn('FIXTURE-SEED', str(error.exception))
+        save.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS script entry points')
+    def test_otpadd_does_not_forward_errors_or_clear_failed_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            shutil.copyfile(ROOT / 'src/add-otp.sh', root / 'add-otp.sh')
+            (root / 'totp.py').write_text('import sys\nprint(sys.stdin.read())\nsys.exit("fake diagnostic")\n')
+            for name, body in [('pbpaste', 'echo FIXTURE-SEED'), ('pbcopy', 'touch cleared')]:
+                path = root / name
+                path.write_text('#!/bin/sh\n' + body + '\n')
+                path.chmod(0o700)
+            result = subprocess.run(['/bin/bash', 'add-otp.sh'], cwd=root, capture_output=True,
+                                    env={'PATH': temp + ':/usr/bin:/bin'}, text=True, check=True)
+            self.assertIn('Could not store', result.stdout)
+            self.assertNotIn('FIXTURE-SEED', result.stdout + result.stderr)
+            self.assertNotIn('fake diagnostic', result.stdout + result.stderr)
+            self.assertFalse((root / 'cleared').exists())
+
+
 class ExtensionTests(unittest.TestCase):
     def test_exact_digest_required(self):
         fixture = b"reviewed extension fixture"
-        with patch.object(extension, "SHA256", hashlib.sha256(fixture).hexdigest()):
+        with patch.dict(extension.ARCHIVE_DIGESTS, {extension.VERSION: hashlib.sha256(fixture).hexdigest()}):
             self.assertEqual(extension.verify(fixture), fixture)
             with self.assertRaises(BridgeError):
                 extension.verify(fixture + b"modified")
+            with self.assertRaises(BridgeError):
+                extension.verify(fixture, '3.4.0')
+            with self.assertRaises(BridgeError):
+                extension.verify(fixture, 'unknown')
+
+    def test_setup_requires_current_digest_and_does_not_clobber_old_archive(self):
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(extension, 'data_dir', return_value=Path(root)), \
+             patch('urllib.request.urlopen') as download:
+            old, new = b'old fixture', b'new fixture'
+            cached = extension.archive_path('3.4.0')
+            cached.write_bytes(old)
+            response = download.return_value.__enter__.return_value
+            response.url = 'https://clients2.googleusercontent.com/fixture'
+            pins = {'3.4.0': hashlib.sha256(old).hexdigest(), extension.VERSION: hashlib.sha256(new).hexdigest()}
+            with patch.dict(extension.ARCHIVE_DIGESTS, pins):
+                response.read.return_value = old
+                with self.assertRaises(BridgeError):
+                    extension.setup()
+                self.assertFalse(extension.archive_path().exists())
+                response.read.return_value = new
+                extension.setup()
+                extension.setup()
+            self.assertEqual(download.call_count, 2)
+            self.assertEqual(cached.read_bytes(), old)
+            self.assertEqual(extension.archive_path().read_bytes(), new)
+
+    def test_prepare_uses_previous_cache_offline_only_if_current_file_is_absent(self):
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(extension, 'data_dir', return_value=Path(root)), \
+             patch('urllib.request.urlopen') as network:
+            old = b'old fixture'
+            extension.archive_path('3.4.0').write_bytes(old)
+            destination = Path(root) / 'unpacked'
+            with patch.object(extension, 'extract') as unpack:
+                extension.prepare(destination)
+                unpack.assert_called_once_with(old, destination, '3.4.0')
+            extension.archive_path().write_bytes(b'corrupt')
+            with self.assertRaisesRegex(BridgeError, '校验失败'):
+                extension.prepare(destination)
+            network.assert_not_called()
 
     def test_missing_cache_does_not_auto_download_during_copy(self):
         with patch.object(extension, "archive_path", return_value=Path("/missing-extension-fixture.crx")), \

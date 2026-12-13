@@ -33,8 +33,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 Apple's iCloud Passwords extension is not included in this repository or workflow
-archive. Setup downloads version 3.4.0 from the Chrome Web Store and accepts only
-SHA-256 `610ddd342cab1f66c317da9a24206839829a7ba10376afbb21c94781c3d84f26`.
-This pin identifies bytes retrieved over HTTPS; it is not an independent audit
-of Apple's extension or its CRX signing chain. Store updates require an explicit
-workflow update; runtime never substitutes a different extension automatically.
+archive. Setup downloads [iCloud Passwords](https://chromewebstore.google.com/detail/icloud-passwords/pejdijmoenmkgeppbflobdenhhabjlaj)
+from the Chrome Web Store over HTTPS. The workflow pins the exact archive
+digests below and checks the matching manifest version before use.
+
+| Version | Use | SHA-256 |
+| --- | --- | --- |
+| 3.4.1 | Setup and runtime | `d0d3319212c0850c8b3005ca66dd1406fdf1e84b06645bb4750c68b03582d13f` |
+| 3.4.0 | Existing local cache only | `610ddd342cab1f66c317da9a24206839829a7ba10376afbb21c94781c3d84f26` |
+
+Runtime never downloads a replacement or uses a previous archive after a
+verification failure. New store versions require a reviewed workflow update.

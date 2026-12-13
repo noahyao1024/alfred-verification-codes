@@ -1,10 +1,10 @@
-# Security scope of version 0.8.15
+# Security scope of version 0.8.16
 
 This edition keeps pairing briefly so consecutive password/OTP copies do not each
 require a PIN. This intentionally retains authorization longer than 0.6.
 It is not an independently audited password manager or a cryptographic rewrite.
 
-| Boundary | Version 0.8.15 behavior |
+| Boundary | Version 0.8.16 behavior |
 | --- | --- |
 | Browser control | Inherited anonymous CDP pipes; no TCP debugging listener |
 | Session lifetime | 30 minutes idle by default (30–1800 seconds configurable), at most 30 minutes total |
@@ -14,7 +14,7 @@ It is not an independently audited password manager or a cryptographic rewrite.
 | Operation scope | Validated type/domain/username per request; scope cleared between requests; no raw native command or evaluation endpoint |
 | Manual control | `pwlock` cancels an in-flight operation and waits for shutdown |
 | Idle accounting | Valid operations refresh idle time; prewarming an existing session, status, and worker keepalive do not; active pairing is not interrupted by idle time |
-| Extension | Exact pinned archive hash; explicit setup; no silent runtime replacement |
+| Extension | Explicit setup pins 3.4.1. A previously cached 3.4.0 has its own exact hash. No download during searches. |
 | Clipboard | Concealed/transient markers and generation-based timed clearing; cleanup retains no credential |
 | Account UI | Searchable Alfred results show username/title/sites; aliases and selected results bind exact metadata, not a result index or password hash |
 | Manual-entry display | Disabled by default (`pass` copies silently); explicit `pshow` / `pass show` / Control-Return opens a transient native floating window; no Notification Center record; OTP copies never open a value window |
@@ -145,7 +145,11 @@ responses, or secret values. `pass stats` computes local recent average/P95
 summaries from those records. Session metadata contains a PID and token, not
 Apple passwords or PINs. The original standalone
 `otp`/`otpadd` keychain paths remain separate and are not covered by claims about
-the Apple Passwords broker.
+the Apple Passwords broker. The standalone `otp` Alfred action also uses
+the marked clipboard and suppresses codes in notifications. The legacy
+`otpadd` storage path passes the seed to `/usr/bin/security` as a command
+argument, so software with access to process arguments may see it during
+import. Apple Passwords searches and copies never use this seed import path.
 
 The official extension is still loaded unpacked with a bundled MIT bridge and
 `--enable-unsafe-extension-debugging`, controlled over a pipe. Its digest records

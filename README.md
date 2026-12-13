@@ -8,10 +8,12 @@ The existing `otp` / `otpadd` commands also support standalone seeds in your log
 
 ## Setup
 
-Import `dist/Passwords Quick Copy.alfredworkflow`, then run `pwsetup` in Alfred
-to download the pinned iCloud Passwords extension. No apwcli/chauffeur install
-is required. This edition uses Python 3.9+ and its standard library (available
-on this development Mac through Command Line Tools).
+Download [Passwords Quick Copy](https://github.com/noahyao1024/alfred-verification-codes/raw/refs/heads/main/dist/Passwords%20Quick%20Copy.alfredworkflow)
+and double-click it to import the workflow. Run `pwsetup` in Alfred to download
+and verify the pinned [iCloud Passwords extension](https://chromewebstore.google.com/detail/icloud-passwords/pejdijmoenmkgeppbflobdenhhabjlaj).
+The workflow uses `/usr/bin/python3` (Python 3.9+ with the standard library).
+If that command is missing, install the macOS Command Line Tools.
+See also [使用说明](使用说明.md).
 
 Opening `pass` starts the isolated browser/helper in the background without
 querying accounts or asking for a PIN. The first website query asks for Apple pairing. Enter the PIN shown
@@ -25,9 +27,10 @@ lifetime. This replaces 0.6's pairing on every copy.
 
 This requires Alfred Powerpack and a supported Chromium browser (Chrome, Brave,
 Edge, or Chromium) and Apple's browser helper. Setup accepts only the pinned
-3.4.0 extension archive; a different store release fails verification instead
-of silently changing executable code. It is a third-party bridge;
-changes to Apple's extension can affect compatibility. No Apple Passwords CSV
+3.4.1 archive. An existing, verified 3.4.0 cache still works offline when
+3.4.1 is absent. Run `pwsetup` to update it. A failed check on 3.4.1 stops
+the operation even if the older file is present. Changes to Apple's extension
+can affect this third-party bridge. No Apple Passwords CSV
 export or duplicated OTP seed is required for `pass` / `pcode`.
 
 For the standalone `otp` / `otpadd` commands, no setup changes:
@@ -159,9 +162,9 @@ not belong in a searchable log.
 * <kbd>↩</kbd> Copy the current code.
 * <kbd>⌥</kbd><kbd>↩</kbd> Forget this account.
 
-The clipboard is cleared after the delay set in the Workflow's Configuration,
-but only if it still holds the copied value — compared by SHA-256, so the code
-is never held in a shell variable.
+The `otp` keyword uses the same marked clipboard and change-counter cleanup
+as `pass`. Only a status message goes to Alfred. The standalone CLI still
+prints the code when directly invoked with an account name.
 
 Codes are generated locally, so this works offline and never opens the Passwords
 app. The implementation is
@@ -225,7 +228,7 @@ this shipped once with a generator that had never been verified.
 
 ## Troubleshooting
 
-After importing 0.8.15, the next request replaces any older broker and may
+After importing 0.8.16, the next request replaces any older broker and may
 require a new pairing. Saved aliases and workflow configuration remain compatible.
 Cancelling a pairing ends the request, including verification-code lookups.
 

@@ -10,7 +10,7 @@ FEATURES = (
     'interactive', 'lazy_otp', 'lazy_passwords', 'credential_cache',
     'alfred_catalog', 'performance_v1', 'native_ready_v1', 'prewarm_v1',
     'quick_actions_v1', 'pair_rerun_v1', 'cache_validation_v1',
-    'otp_presence_v1', 'metadata_resilience_v1', 'catalog_wakeup_v1',
+    'otp_presence_v1', 'metadata_resilience_v1', 'catalog_wakeup_v1', 'extension_341_v1',
 )
 
 
