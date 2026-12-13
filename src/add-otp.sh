@@ -16,19 +16,13 @@ if [ -z "$CLIP" ]; then
   exit 0
 fi
 
-if [ -n "$ACCOUNT" ]; then
-  OUT="$(printf '%s' "$CLIP" | /usr/bin/python3 "$DIR/totp.py" --store "$ACCOUNT" 2>&1)"
-else
-  OUT="$(printf '%s' "$CLIP" | /usr/bin/python3 "$DIR/totp.py" --store 2>&1)"
-fi
-STATUS=$?
-
-if [ "$STATUS" -ne 0 ]; then
-  echo "$OUT"
+# Never forward a traceback or a keychain command line to Alfred.
+if ! printf '%s' "$CLIP" | /usr/bin/python3 -I "$DIR/totp.py" --store "$ACCOUNT" >/dev/null 2>&1; then
+  echo "Could not store the code. Check the account name, seed and keychain access."
   exit 0
 fi
 
 # The clipboard was holding a seed. Do not leave it there.
 printf '' | pbcopy
 
-echo "$OUT"
+echo "Verification code account saved."

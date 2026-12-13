@@ -148,17 +148,20 @@ def store(account, secret):
     if not secret:
         raise ValueError("empty secret")
     code_for(secret)  # validate now, so a typo fails here and not at 3am
-    subprocess.run(
-        ["security", "add-generic-password", "-U",
+    # CalledProcessError includes the command arguments, including the seed.
+    result = subprocess.run(
+        ["/usr/bin/security", "add-generic-password", "-U",
          "-s", SERVICE, "-a", account, "-w", secret],
-        check=True, capture_output=True,
+        capture_output=True,
     )
+    if result.returncode:
+        raise RuntimeError("Could not save the seed in the login keychain.")
     index_save(index_load() + [account])
 
 
 def load(account):
     r = subprocess.run(
-        ["security", "find-generic-password", "-s", SERVICE, "-a", account, "-w"],
+        ["/usr/bin/security", "find-generic-password", "-s", SERVICE, "-a", account, "-w"],
         capture_output=True, text=True,
     )
     if r.returncode != 0:
@@ -168,7 +171,7 @@ def load(account):
 
 def remove(account):
     subprocess.run(
-        ["security", "delete-generic-password", "-s", SERVICE, "-a", account],
+        ["/usr/bin/security", "delete-generic-password", "-s", SERVICE, "-a", account],
         capture_output=True,
     )
     index_save([n for n in index_load() if n != account])
@@ -275,8 +278,10 @@ def main():
                 sys.exit("Give an account name: a bare secret carries none.")
         try:
             store(account, secret)
-        except ValueError as exc:
-            sys.exit(f"That does not look like a TOTP secret: {exc}")
+        except (ValueError, ArithmeticError):
+            sys.exit("That does not look like a valid TOTP secret.")
+        except (OSError, RuntimeError):
+            sys.exit("Could not save the seed or its account index.")
         print(f"Stored {account}")
         return
 
